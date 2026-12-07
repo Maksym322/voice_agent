@@ -9,9 +9,7 @@ One independent Docker Compose installation per organization — full local owne
 ## Live Demo — Try It Now
 
 - **URL:** [https://voice.wakslab.xyz](https://voice.wakslab.xyz)
-- **Demo account (`operator` role — read-only config, voice calls enabled):**
-  - **Email:** `guest@wakslab.xyz`
-  - **Password:** `1212121212121212121212`
+- **Demo access (`operator` role — read-only config, live voice calls enabled):** credentials are included in my CV or available on request.
 - *Demo guardrails active: 150s max call duration, 1 concurrent call, 15 calls/day cap.*
 
 ### How to test in 60 seconds
