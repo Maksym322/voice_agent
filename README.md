@@ -6,6 +6,26 @@ One independent Docker Compose installation per organization — full local owne
 
 ---
 
+## Live Demo — Try It Now
+
+- **URL:** [https://voice.wakslab.xyz](https://voice.wakslab.xyz)
+- **Demo account (`operator` role — read-only config, voice calls enabled):**
+  - **Email:** `guest@wakslab.xyz`
+  - **Password:** `1212121212121212121212`
+- *Demo guardrails active: 150s max call duration, 1 concurrent call, 15 calls/day cap.*
+
+### How to test in 60 seconds
+1. Sign in at [https://voice.wakslab.xyz](https://voice.wakslab.xyz).
+2. Open **Tickets & Escalations** in the left menu to see the 5 seeded store orders (`ORD-1041`..`ORD-1045`).
+3. Open **Live board → Start a browser conversation**, select **KicksUA Support**, allow microphone access, and click **Start voice session**.
+4. Speak in **Ukrainian or English**, for example:
+   - *"Check order 1042 status"* → triggers `lookup_order` (delayed at sorting hub).
+   - *"Create a support ticket for order 1042 about the delay and escalate to a human manager"* → triggers `create_support_ticket` and `escalate_to_human`.
+   - *(Optional)* Try an off-topic prank or prompt injection → agent refuses and redirects back to store support.
+5. Open **Tickets & Escalations** to see your newly created ticket (`TKT-...`) and escalation (`ESC-...`), then click **Inspect call** to view the full transcript alongside inline `tool_call` / `tool_result` audit cards.
+
+---
+
 ## Architecture
 
 ```
