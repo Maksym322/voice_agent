@@ -1,0 +1,23 @@
+# Minimal Caddyfile for Oracle VPS (automatic Let's Encrypt HTTPS + access logs)
+# Replace demo.yourdomain.com with your real domain pointed at your Oracle VPS public IP.
+#
+# Run on Oracle VPS:
+#   sudo apt install -y caddy
+#   sudo cp deploy/Caddyfile.example /etc/caddy/Caddyfile
+#   sudo systemctl reload caddy
+
+demo.yourdomain.com {
+	encode gzip
+
+	log {
+		output file /var/log/caddy/voice-fleet-access.log {
+			roll_size 10mb
+			roll_keep 5
+		}
+		format json
+	}
+
+	reverse_proxy 127.0.0.1:8080 {
+		header_up X-Real-IP {remote_host}
+	}
+}

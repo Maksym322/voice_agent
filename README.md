@@ -1,106 +1,90 @@
 # Voice Fleet
 
-For the existing home laptop installation, see the reviewed but unexecuted
-[upgrade preparation](docs/home-upgrade.md). Development orchestration metadata
-is in `.fleet/`; it does not turn this product into an AI server manager.
+**Self-hosted Voice AI Agent Platform with Strict Tool Boundary, Immutable Config Versioning, and Operator Console.**
 
-Self-hosted voice-agent platform for one organization per independent installation.
-VF-001 provides the API and sign-in dashboard. VF-002 adds agent drafts,
-immutable published versions, and environment bindings. VF-003 adds browser
-voice sessions and a registered worker. VF-009 adds the operator console for
-real sessions, history, diagnostics, and saved views. Live audio acceptance
-requires a configured LiveKit server and provider credentials. VF-005 has a
-bounded outbound phone-test slice and number-scoped inbound routing code.
-Carrier delivery and real phone acceptance remain pending.
+One independent Docker Compose installation per organization — full local ownership of PostgreSQL transcripts, provider keys, and tool execution.
 
-## Local start
+---
 
-Prerequisites: Docker Engine with Compose. On Windows use `docker.exe`; the
-unqualified `docker` command on the original development machine was shadowed by
-an unrelated empty file. No Python, Node, provider keys, or paid APIs are required
-to run the Compose application.
+## Architecture
 
-1. Copy `.env.example` to ignored `.env`. Choose a new, unique password. Set
-   `POSTGRES_PASSWORD` and put the same password in `DATABASE_URL`; URL-encode
-   special characters in the URL. Keep `APP_ORIGIN=http://localhost:8080` unless
-   changing `WEB_PORT` too. Empty values are rejected. Never commit `.env`.
-2. Start Docker Engine, then run:
-
-   ```powershell
-   docker.exe compose build
-   docker.exe compose up -d
-   docker.exe compose ps
-   ```
-
-   Compose starts PostgreSQL, applies the versioned migration, then starts the
-   API and dashboard. The worker registers only when LiveKit is configured; it
-   exits with a clear unavailable message otherwise. A failed migration
-   prevents API startup.
-   Open http://localhost:8080 and check http://localhost:8080/health/ready.
-3. Create the first administrator interactively. There is no default account:
-
-   ```powershell
-   docker.exe compose run --rm api python -m voice_fleet_api.admin create-user --role admin
-   ```
-
-   Enter the email and a new password of at least 12 characters at the prompts.
-   Passwords are stored as Argon2 hashes. Then sign in in the browser.
-4. To stop without deleting data, run `docker.exe compose down`. To rerun the
-   migration manually, use `docker.exe compose run --rm api alembic upgrade head`.
-   A second run should succeed without changing users.
-
-On Linux/macOS, use `docker` in place of `docker.exe`. The default ports are
-8080 for the dashboard/API and 5433 for PostgreSQL, both bound to localhost.
-Change `WEB_PORT` and `APP_ORIGIN` together. See [authentication](docs/authentication.md),
-[migrations](docs/migrations.md), [testing](docs/testing.md), and the
-[operator console contract](docs/operator-console.md). The Numbers page stays
-empty until an admin configures a real owned number and LiveKit inbound route.
-For a paid voice smoke test, see the [live setup and cost guide](docs/live-setup-and-cost.md).
-
-## Development checks
-
-The pinned development tools are Python 3.12.10, uv 0.9.8, and Node 24.11.1.
-Install dependencies with `uv sync --locked --all-packages --group dev` and
-`npm ci`. Browser checks also need `npx playwright install chromium`.
-From the repository root:
-
-```powershell
-uv run --frozen --all-packages ruff check .
-uv run --frozen --all-packages ruff format --check .
-uv run --frozen --all-packages mypy apps/api/src apps/voice-worker/src tests
-uv run --frozen --all-packages pytest tests/unit
-npm run lint
-npm run typecheck
-npm run build
+```
+Browser / SIP Phone ──▶ LiveKit Cloud / Self-Hosted
+                              │
+                              ▼
+                     apps/voice-worker
+          Deepgram Nova-3 (STT) → Gemini / OpenAI (LLM) → Cartesia Sonic-3 (TTS)
+                              │
+                    Strict Tool Boundary (allowlist + server session_id)
+                              │
+                              ▼
+                    apps/api (FastAPI) ──▶ PostgreSQL 17 (Alembic 0008)
+                              ▲                     │
+                              │                     ▼
+                    apps/web (React + TS)    Optional Telegram Alerts
+              Overview · Tickets & Escalations · Live Board · Agents · SIP Numbers
 ```
 
-Database integration tests need a **disposable** PostgreSQL database whose name
-begins `voice_fleet_test`. Set `TEST_DATABASE_URL` to its host-reachable URL
-and run `uv run --frozen --all-packages pytest tests/integration`. The tests
-refuse any other database name and clear their test tables. Do not point them at
-the normal installation. `uv run --frozen --all-packages python scripts/check_integration.py`
-creates its own disposable database when you do not have one. `npm run test:e2e` and
-`uv run --frozen --all-packages python scripts/check_startup.py` each create
-and remove their own uniquely named disposable Compose stack. They require
-Docker Engine; the browser command also requires Chromium. Regular checks use
-synthetic users and no paid APIs.
+### Core Capabilities
 
-The GitHub Actions workflow runs these checks on pushes and pull requests when
-a GitHub repository is connected. A local pass does not establish a hosted CI pass.
+- **Immutable Agent Versioning & Rollback:** `draft → publish (immutable JSON snapshot) → activate binding` per environment (`local`, `staging`, `production`). Active calls stay pinned to their starting snapshot.
+- **Strict Tool Boundary & Audit Trail (`apps/api/src/voice_fleet_api/tools.py`):**
+  - Only tools explicitly enabled in `config.tool_allowlist` are bound to the LiveKit agent.
+  - Server-side `session_id` is enforced outside LLM control; every allowed, denied, or failed tool call writes a sanitized audit event (`tool_call`, `tool_result`, `tool_denied`) to `session_events`.
+  - Host-side credential brokering: provider keys and optional Telegram bot credentials stay in `.env` (`env:NAME` references), never in agent configs or database snapshots.
+- **Reference E-Commerce Support Case (`examples/ecommerce-support-agent.json`):**
+  - `lookup_order(order_number)` — queries seeded store orders (`ORD-1041`..`ORD-1045`).
+  - `create_support_ticket(order_number, issue_type, summary, urgency)` — creates a real support ticket in PostgreSQL (+ optional Telegram notification).
+  - `escalate_to_human(reason, urgency, order_number)` — raises a high-priority human escalation (`ESC-...`) surfaced in the console.
+- **Operator & Client Console (`apps/web`):**
+  - Role-based access (`admin`, `operator`, `viewer`), Argon2 password hashing, opaque server sessions with CSRF/Origin checks.
+  - **Tickets & Escalations** queue with live status updates (`open`, `in_progress`, `resolved`), escalation badges, seeded order reference, and 1-click **Inspect call** linking directly to the full transcript and inline tool-call cards.
+  - **Live Board & History** with real-time transcripts, interruption tracking, and speech-end-to-playback latency metrics.
+- **SIP Telephony Ready (VF-005):** Outbound test calling (`CreateSIPParticipant`) and inbound number-scoped LiveKit trunk/dispatch lifecycle (`active`, `deprovisioning`, `retired`). *(Browser audio verified live; carrier SIP acceptance pending carrier provisioning.)*
+- **EvalCore Golden Dataset (`examples/ecommerce-eval-dataset.jsonl`):** 8 structured evaluation cases covering order lookup, damaged/return tickets, escalation, not-found handling, and prompt-injection resistance.
 
-## Project status
+---
 
-VF-001 is ready for owner acceptance; see its
-[acceptance record](docs/vf-001-acceptance.md). VF-002 implementation is ready
-for manual acceptance; see [its record](docs/vf-002-acceptance.md). VF-003 code
-and VF-009 console code passed local automated checks in this isolated branch;
-see their [acceptance records](docs/vf-003-acceptance.md) and
-[console record](docs/vf-009-acceptance.md). The worker uses a provisional
-direct-provider pipeline. The owner confirmed an audible response and both
-transcripts. Interruption, network loss, and two-installation branding still
-require manual checks and the provider,
-language, budget, and LiveKit hosting decisions. See the
-[session contract](docs/sessions.md). Product scope and open decisions remain
-in [product](docs/product.md), [architecture](docs/architecture.md), and
-[decisions](docs/decisions.md). The GitHub remote is connected and VF-001 CI passed on the foundation branch. Deployment is not connected.
-Choose a license before a public release.
+## Quick Start (Docker Compose)
+
+Prerequisites: Docker Engine with Compose.
+
+1. Copy `.env.example` to `.env` and set `POSTGRES_PASSWORD`, `DATABASE_URL`, and provider keys (`LIVEKIT_*`, `DEEPGRAM_API_KEY`, `GOOGLE_API_KEY` or `OPENAI_API_KEY`, `CARTESIA_API_KEY`). Optionally set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` for instant ticket alerts.
+2. Build and start the stack:
+
+   ```bash
+   docker compose build
+   docker compose up -d
+   docker compose ps
+   ```
+
+3. Create an admin user:
+
+   ```bash
+   docker compose run --rm api python -m voice_fleet_api.admin create-user --role admin
+   ```
+
+4. Open `http://localhost:8080`, sign in, go to **Agents → Import** and load `examples/ecommerce-support-agent.json`, then click **Publish** → **Activate (local)**.
+5. Open **Live board → Start a browser conversation**, allow microphone access, and ask about order `1042` to test live `lookup_order`, `create_support_ticket`, and `escalate_to_human` end-to-end.
+
+---
+
+## Tech Stack
+
+- **Backend:** Python 3.12, FastAPI, SQLAlchemy 2.0, Alembic, Pydantic v2, PostgreSQL 17
+- **Voice Pipeline:** LiveKit Agents, Deepgram Nova-3 (STT), Google Gemini 3.5 Flash-Lite / OpenAI GPT-4o mini (LLM), Cartesia Sonic-3 (TTS)
+- **Frontend:** React, TypeScript, Vite, Nginx
+- **Quality & Testing:** Pytest (32 unit tests + integration suite), Ruff, Mypy, Playwright E2E, EvalCore JSONL dataset
+
+---
+
+## Local Verification
+
+```bash
+uv run --frozen --all-packages ruff check .
+uv run --frozen --all-packages mypy apps/api/src apps/voice-worker/src tests
+uv run --frozen --all-packages pytest tests/unit
+npm run build --workspace @voice-fleet/web
+```
+
+Detailed technical contracts live in `docs/`: [architecture.md](docs/architecture.md), [configuration.md](docs/configuration.md), [sessions.md](docs/sessions.md), [operator-console.md](docs/operator-console.md), and [live-setup-and-cost.md](docs/live-setup-and-cost.md).

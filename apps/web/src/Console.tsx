@@ -5,6 +5,7 @@ import { VoicePlayground } from "./VoicePlayground";
 type Identity = { id: string; email: string; role: string; csrf_token: string };
 type Page =
 	| "overview"
+	| "tickets"
 	| "board"
 	| "history"
 	| "agents"
@@ -69,9 +70,43 @@ type Diagnostic = {
 type DiagnosticPage = { items: Diagnostic[]; next_cursor: string | null };
 type Overview = {
 	counts: Record<Status, number>;
+	tickets?: { open: number; escalated: number; total: number };
 	database: string;
 	worker: string;
 	worker_note: string;
+};
+type TicketStatus = "open" | "in_progress" | "resolved";
+type Ticket = {
+	id: string;
+	ref: string;
+	session_id: string | null;
+	order_number: string | null;
+	issue_type: string;
+	summary: string;
+	urgency: string;
+	escalated: boolean;
+	status: TicketStatus;
+	created_at: string;
+	updated_at: string;
+};
+type TicketPage = {
+	items: Ticket[];
+	counts: {
+		open: number;
+		in_progress: number;
+		resolved: number;
+		escalated: number;
+	};
+};
+type DemoOrder = {
+	id: string;
+	order_number: string;
+	customer_name: string;
+	status: string;
+	items_summary: string;
+	tracking_number: string | null;
+	eta: string | null;
+	total_uah: number;
 };
 type Agent = { id: string; name: string };
 type PhoneNumber = {
@@ -87,6 +122,7 @@ type PhoneNumber = {
 
 const titles: Record<Page, string> = {
 	overview: "Overview",
+	tickets: "Tickets & Escalations",
 	board: "Live board",
 	history: "History",
 	agents: "Agents",
@@ -211,6 +247,14 @@ export function Console({
 	const [newProvider, setNewProvider] = useState("");
 	const [newRoute, setNewRoute] = useState("");
 	const [numberBusy, setNumberBusy] = useState(false);
+	const [tickets, setTickets] = useState<TicketPage>({
+		items: [],
+		counts: { open: 0, in_progress: 0, resolved: 0, escalated: 0 },
+	});
+	const [orders, setOrders] = useState<DemoOrder[]>([]);
+	const [ticketFilter, setTicketFilter] = useState<
+		"all" | "escalated" | TicketStatus
+	>("all");
 	const selectedId = selected?.id;
 
 	useEffect(() => {
@@ -233,6 +277,27 @@ export function Console({
 			.then(setNumbers)
 			.catch((reason: unknown) => setError(String(reason)));
 	}, [identity, page]);
+
+	useEffect(() => {
+		if (page !== "tickets") return;
+		const loadTickets = () => {
+			const params = new URLSearchParams({ limit: "50" });
+			if (ticketFilter === "escalated") {
+				params.set("escalated", "true");
+			} else if (ticketFilter !== "all") {
+				params.set("status", ticketFilter);
+			}
+			void api<TicketPage>(`/api/tickets?${params}`, identity)
+				.then(setTickets)
+				.catch((reason: unknown) => setError(String(reason)));
+		};
+		loadTickets();
+		void api<{ items: DemoOrder[] }>("/api/orders", identity)
+			.then((res) => setOrders(res.items))
+			.catch((reason: unknown) => setError(String(reason)));
+		const timer = window.setInterval(loadTickets, 3000);
+		return () => window.clearInterval(timer);
+	}, [identity, page, ticketFilter]);
 
 	useEffect(() => {
 		const timer = window.setInterval(() => setNow(Date.now()), 1000);
@@ -330,6 +395,27 @@ export function Console({
 				identity,
 			);
 			openSession(session);
+		} catch (reason) {
+			setError(String(reason));
+		}
+	}
+
+	async function updateTicketStatus(ticketId: string, status: TicketStatus) {
+		setError("");
+		try {
+			const updated = await api<Ticket>(
+				`/api/tickets/${ticketId}`,
+				identity,
+				"PATCH",
+				{ status },
+			);
+			setTickets((prev) => ({
+				...prev,
+				items: prev.items.map((item) =>
+					item.id === updated.id ? updated : item,
+				),
+			}));
+			setMessage(`Ticket ${updated.ref} marked as ${status.replace("_", " ")}.`);
 		} catch (reason) {
 			setError(String(reason));
 		}
@@ -508,12 +594,48 @@ export function Console({
 						<div className="stat-grid">
 							{(["pending", "active", "error", "ended"] as Status[]).map(
 								(status) => (
-									<div className="stat" key={status}>
+									<div className="stat" key={status} data-tone={status}>
 										<span>{status}</span>
 										<strong>{overview?.counts[status] ?? "—"}</strong>
 									</div>
 								),
 							)}
+							<div className="stat" data-tone="tickets">
+								<span>Open tickets</span>
+								<strong>{overview?.tickets?.open ?? 0}</strong>
+							</div>
+							<div className="stat" data-tone="escalated">
+								<span>Escalations</span>
+								<strong>{overview?.tickets?.escalated ?? 0}</strong>
+							</div>
+						</div>
+						<div className="overview-columns">
+							<section className="panel">
+								<h2>Customer queue</h2>
+								<p className="subtle">
+									Support tickets and human escalations created by voice agents
+									through the server tool boundary.
+								</p>
+								<p>
+									<strong>{overview?.tickets?.open ?? 0}</strong> open ·{" "}
+									<strong>{overview?.tickets?.escalated ?? 0}</strong>{" "}
+									escalated
+								</p>
+								{config?.modules.includes("tickets") && (
+									<button type="button" onClick={() => setPage("tickets")}>
+										Open tickets queue
+									</button>
+								)}
+							</section>
+							<section className="panel">
+								<h2>Recent live sessions</h2>
+								<p>{board.length} visible sessions</p>
+								{config?.modules.includes("board") && (
+									<button type="button" onClick={() => setPage("board")}>
+										Open live board
+									</button>
+								)}
+							</section>
 						</div>
 						<section className="panel">
 							<h2>Service readiness</h2>
@@ -523,15 +645,171 @@ export function Console({
 								{overview?.worker_note ?? "Waiting for service state."}
 							</p>
 						</section>
+					</>
+				)}
+				{page === "tickets" && (
+					<>
+						<div className="stat-grid">
+							<div className="stat" data-tone="escalated">
+								<span>Escalated</span>
+								<strong>{tickets.counts.escalated}</strong>
+							</div>
+							<div className="stat" data-tone="active">
+								<span>Open</span>
+								<strong>{tickets.counts.open}</strong>
+							</div>
+							<div className="stat" data-tone="pending">
+								<span>In progress</span>
+								<strong>{tickets.counts.in_progress}</strong>
+							</div>
+							<div className="stat" data-tone="ended">
+								<span>Resolved</span>
+								<strong>{tickets.counts.resolved}</strong>
+							</div>
+						</div>
 						<section className="panel">
-							<h2>Recent live sessions</h2>
-							<p>{board.length} visible sessions</p>
-							{config?.modules.includes("board") && (
-								<button type="button" onClick={() => setPage("board")}>
-									Open live board
-								</button>
+							<div className="panel-header">
+								<div>
+									<h2>Support tickets & escalations</h2>
+									<p className="subtle">
+										Created automatically when the voice agent calls{" "}
+										<code>create_support_ticket</code> or{" "}
+										<code>escalate_to_human</code>.
+									</p>
+								</div>
+								<div className="filter-pills" role="group" aria-label="Filter tickets">
+									{(
+										[
+											["all", "All"],
+											["escalated", "Escalated"],
+											["open", "Open"],
+											["in_progress", "In progress"],
+											["resolved", "Resolved"],
+										] as const
+									).map(([key, label]) => (
+										<button
+											type="button"
+											key={key}
+											className={
+												ticketFilter === key ? "pill pill-active" : "pill"
+											}
+											onClick={() => setTicketFilter(key)}
+										>
+											{label}
+										</button>
+									))}
+								</div>
+							</div>
+							{tickets.items.length === 0 ? (
+								<div className="empty-state">
+									<p>No tickets match this filter yet.</p>
+									<p className="subtle">
+										Start a browser or phone call with the e-commerce agent and
+										ask about an order or request a manager.
+									</p>
+								</div>
+							) : (
+								<div className="ticket-list">
+									{tickets.items.map((ticket) => (
+										<article
+											className={
+												ticket.escalated
+													? "ticket-card ticket-escalated"
+													: "ticket-card"
+											}
+											key={ticket.id}
+										>
+											<div className="ticket-top">
+												<div className="ticket-badges">
+													<span className="mono-badge">{ticket.ref}</span>
+													{ticket.escalated && (
+														<span className="badge badge-danger">
+															Escalated
+														</span>
+													)}
+													<span className="badge">{ticket.issue_type}</span>
+													<span className="badge">{ticket.urgency}</span>
+													{ticket.order_number && (
+														<span className="mono-badge">
+															{ticket.order_number}
+														</span>
+													)}
+												</div>
+												<small className="subtle">
+													{localTime(ticket.created_at)}
+												</small>
+											</div>
+											<p className="ticket-summary">{ticket.summary}</p>
+											<div className="ticket-actions">
+												<select
+													aria-label={`Status for ${ticket.ref}`}
+													value={ticket.status}
+													onChange={(event) =>
+														void updateTicketStatus(
+															ticket.id,
+															event.target.value as TicketStatus,
+														)
+													}
+												>
+													<option value="open">Open</option>
+													<option value="in_progress">In progress</option>
+													<option value="resolved">Resolved</option>
+												</select>
+												{ticket.session_id && (
+													<button
+														type="button"
+														className="btn-secondary"
+														onClick={() =>
+															void openLogSession(ticket.session_id!)
+														}
+													>
+														Inspect call
+													</button>
+												)}
+											</div>
+										</article>
+									))}
+								</div>
 							)}
 						</section>
+						<details className="call-launcher" open>
+							<summary>Demo store orders ({orders.length} seeded)</summary>
+							<div className="orders-table-wrap">
+								<table className="data-table">
+									<thead>
+										<tr>
+											<th>Order</th>
+											<th>Customer</th>
+											<th>Status</th>
+											<th>Items</th>
+											<th>ETA / Tracking</th>
+											<th>Total</th>
+										</tr>
+									</thead>
+									<tbody>
+										{orders.map((order) => (
+											<tr key={order.id}>
+												<td>
+													<code>{order.order_number}</code>
+												</td>
+												<td>{order.customer_name}</td>
+												<td>
+													<span className="badge">{order.status}</span>
+												</td>
+												<td>{order.items_summary}</td>
+												<td className="subtle">
+													{order.eta ?? "—"}
+													{order.tracking_number
+														? ` · ${order.tracking_number}`
+														: ""}
+												</td>
+												<td className="tabular">{order.total_uah} UAH</td>
+											</tr>
+										))}
+									</tbody>
+								</table>
+							</div>
+						</details>
 					</>
 				)}
 				{page === "board" && (
@@ -1117,13 +1395,33 @@ export function Console({
 						{detailTab === "conversation" && (
 							<ol className="timeline">
 								{events
-									.filter((event) => event.kind === "transcript")
+									.filter(
+										(event) =>
+											event.kind === "transcript" ||
+											event.kind === "tool_call" ||
+											event.kind === "tool_result" ||
+											event.kind === "tool_denied",
+									)
 									.map((event) => (
-										<li key={event.id}>
+										<li
+											key={event.id}
+											className={
+												event.kind === "transcript"
+													? `msg msg-${event.speaker ?? "agent"}`
+													: `msg msg-tool msg-${event.kind}`
+											}
+										>
 											<small>
-												{localTime(event.created_at)} · {event.speaker}
+												{localTime(event.created_at)} ·{" "}
+												{event.kind === "transcript"
+													? event.speaker
+													: event.kind.replace("_", " ")}
 											</small>
 											<p>{event.text}</p>
+											{event.kind !== "transcript" &&
+												Object.keys(event.details).length > 0 && (
+													<pre>{JSON.stringify(event.details, null, 2)}</pre>
+												)}
 											{event.details.final === false && <em>Interim</em>}
 											{event.details.interrupted === true && (
 												<em>Interrupted; partial output</em>

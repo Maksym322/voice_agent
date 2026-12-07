@@ -33,12 +33,14 @@ from voice_fleet_api.models import (
     Agent,
     AgentVersion,
     AuditEvent,
+    DemoOrder,
     DeploymentBinding,
     LoginSession,
     OperatorView,
     PhoneNumber,
     SessionDiagnostic,
     SessionEvent,
+    SupportTicket,
     User,
     VoiceSession,
 )
@@ -50,6 +52,7 @@ from voice_fleet_api.security import (
     now_utc,
     verify_password,
 )
+from voice_fleet_api.tools import _notify_telegram
 
 COOKIE_NAME = "vf_session"
 Db = Annotated[Session, Depends(get_db)]
@@ -233,7 +236,7 @@ def readiness(db: Db) -> dict[str, str]:
         db.execute(text("SELECT 1"))
     except Exception as exc:
         raise HTTPException(503, "Database or migrations unavailable") from exc
-    if revision != "0007_phone_route_lifecycle":
+    if revision != "0008_ecommerce_tools":
         raise HTTPException(503, "Database migration required")
     return {"status": "ready"}
 
@@ -671,6 +674,32 @@ def start_voice_session(
         raise HTTPException(409, "Active version is unavailable")
     config = AgentConfig.model_validate(version.snapshot)
     started = now_utc()
+    if settings.demo_max_concurrent_sessions > 0:
+        active_now = (
+            db.scalar(
+                select(func.count(VoiceSession.id)).where(
+                    VoiceSession.status.in_(("pending", "active"))
+                )
+            )
+            or 0
+        )
+        if active_now >= settings.demo_max_concurrent_sessions:
+            raise HTTPException(
+                429,
+                "Demo capacity reached: another voice call is currently active.",
+            )
+    if settings.demo_max_daily_sessions > 0:
+        day_start = started.replace(hour=0, minute=0, second=0, microsecond=0)
+        today_count = (
+            db.scalar(
+                select(func.count(VoiceSession.id)).where(VoiceSession.created_at >= day_start)
+            )
+            or 0
+        )
+        if today_count >= settings.demo_max_daily_sessions:
+            raise HTTPException(
+                429, "Daily demo session limit reached. Please try again tomorrow."
+            )
     voice_id = uuid4()
     voice = VoiceSession(
         id=voice_id,
@@ -714,6 +743,12 @@ def start_voice_session(
         )
         db.commit()
         raise HTTPException(503, "Voice service is unavailable") from exc
+    if settings.notify_telegram_traffic:
+        _notify_telegram(
+            settings,
+            f"Voice Fleet demo call started\nUser: {login.user.email} ({login.user.role})\n"
+            f"Session: {str(voice.id)[:8]}",
+        )
     return {**voice_view(voice), "url": browser_url, "token": token}
 
 
@@ -759,6 +794,32 @@ def start_outbound_test(
         raise HTTPException(409, "Active version is unavailable")
     config = AgentConfig.model_validate(version.snapshot)
     started = now_utc()
+    if settings.demo_max_concurrent_sessions > 0:
+        active_now = (
+            db.scalar(
+                select(func.count(VoiceSession.id)).where(
+                    VoiceSession.status.in_(("pending", "active"))
+                )
+            )
+            or 0
+        )
+        if active_now >= settings.demo_max_concurrent_sessions:
+            raise HTTPException(
+                429,
+                "Demo capacity reached: another voice call is currently active.",
+            )
+    if settings.demo_max_daily_sessions > 0:
+        day_start = started.replace(hour=0, minute=0, second=0, microsecond=0)
+        today_count = (
+            db.scalar(
+                select(func.count(VoiceSession.id)).where(VoiceSession.created_at >= day_start)
+            )
+            or 0
+        )
+        if today_count >= settings.demo_max_daily_sessions:
+            raise HTTPException(
+                429, "Daily demo session limit reached. Please try again tomorrow."
+            )
     voice_id = uuid4()
     voice = VoiceSession(
         id=voice_id,
@@ -1285,9 +1346,22 @@ def console_overview(db: Db, login: CurrentSession) -> dict[str, object]:
     if login.user.role != "admin":
         query = query.where(VoiceSession.started_by == login.user_id)
     counts = {status: count for status, count in db.execute(query)}
+    ticket_rows = db.execute(
+        select(SupportTicket.status, SupportTicket.escalated, func.count()).group_by(
+            SupportTicket.status, SupportTicket.escalated
+        )
+    ).all()
+    open_tickets = sum(count for st, _, count in ticket_rows if st != "resolved")
+    escalated_tickets = sum(count for st, esc, count in ticket_rows if esc and st != "resolved")
+    total_tickets = sum(count for _, _, count in ticket_rows)
     return {
         "counts": {
             status: counts.get(status, 0) for status in ("pending", "active", "error", "ended")
+        },
+        "tickets": {
+            "open": open_tickets,
+            "escalated": escalated_tickets,
+            "total": total_tickets,
         },
         "database": "ready",
         "worker": "unverified",
@@ -1422,4 +1496,102 @@ def console_logs(
             if len(rows) > limit
             else None
         ),
+    }
+
+
+class TicketPatchBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["open", "in_progress", "resolved"]
+
+
+def ticket_view(ticket: SupportTicket) -> dict[str, object]:
+    prefix = "ESC" if ticket.escalated else "TKT"
+    return {
+        "id": str(ticket.id),
+        "ref": f"{prefix}-{str(ticket.id)[:6].upper()}",
+        "session_id": str(ticket.session_id) if ticket.session_id else None,
+        "order_number": ticket.order_number,
+        "issue_type": ticket.issue_type,
+        "summary": ticket.summary,
+        "urgency": ticket.urgency,
+        "escalated": ticket.escalated,
+        "status": ticket.status,
+        "created_at": ticket.created_at.isoformat(),
+        "updated_at": ticket.updated_at.isoformat(),
+    }
+
+
+@app.get("/api/tickets")
+def list_tickets(
+    db: Db,
+    login: CurrentSession,
+    status: Literal["open", "in_progress", "resolved"] | None = None,
+    escalated: bool | None = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+) -> dict[str, object]:
+    can_use_playground(login)
+    query = select(SupportTicket)
+    if status is not None:
+        query = query.where(SupportTicket.status == status)
+    if escalated is not None:
+        query = query.where(SupportTicket.escalated.is_(escalated))
+    rows = db.scalars(
+        query.order_by(
+            SupportTicket.escalated.desc(),
+            SupportTicket.created_at.desc(),
+            SupportTicket.id.desc(),
+        ).limit(limit)
+    ).all()
+    all_counts = db.execute(
+        select(SupportTicket.status, SupportTicket.escalated, func.count()).group_by(
+            SupportTicket.status, SupportTicket.escalated
+        )
+    ).all()
+    return {
+        "items": [ticket_view(row) for row in rows],
+        "counts": {
+            "open": sum(c for st, _, c in all_counts if st == "open"),
+            "in_progress": sum(c for st, _, c in all_counts if st == "in_progress"),
+            "resolved": sum(c for st, _, c in all_counts if st == "resolved"),
+            "escalated": sum(c for st, esc, c in all_counts if esc and st != "resolved"),
+        },
+    }
+
+
+@app.patch("/api/tickets/{ticket_id}")
+def update_ticket_status(
+    ticket_id: UUID,
+    body: TicketPatchBody,
+    db: Db,
+    login: Annotated[LoginSession, Depends(require_csrf)],
+) -> dict[str, object]:
+    can_use_playground(login)
+    ticket = db.scalar(select(SupportTicket).where(SupportTicket.id == ticket_id).with_for_update())
+    if ticket is None:
+        raise HTTPException(404, "Ticket not found")
+    ticket.status = body.status
+    ticket.updated_at = now_utc()
+    db.commit()
+    return ticket_view(ticket)
+
+
+@app.get("/api/orders")
+def list_demo_orders(db: Db, login: CurrentSession) -> dict[str, object]:
+    can_use_playground(login)
+    rows = db.scalars(select(DemoOrder).order_by(DemoOrder.order_number.asc())).all()
+    return {
+        "items": [
+            {
+                "id": str(row.id),
+                "order_number": row.order_number,
+                "customer_name": row.customer_name,
+                "status": row.status,
+                "items_summary": row.items_summary,
+                "tracking_number": row.tracking_number,
+                "eta": row.eta,
+                "total_uah": row.total_uah,
+            }
+            for row in rows
+        ]
     }

@@ -28,7 +28,12 @@ class Settings(BaseSettings):
     console_brand_name: str = Field(default="Voice Fleet", min_length=1, max_length=60)
     console_accent_color: str = Field(default="#0b5960", pattern=r"^#[0-9a-fA-F]{6}$")
     console_default_groups: str = "pending,active,error,ended"
-    console_visible_modules: str = "overview,board,history,agents,numbers,logs,settings"
+    console_visible_modules: str = "overview,tickets,board,history,agents,numbers,logs,settings"
+    telegram_bot_token: str | None = None
+    telegram_chat_id: str | None = None
+    demo_max_daily_sessions: int = Field(default=0, ge=0, le=1000)
+    demo_max_concurrent_sessions: int = Field(default=0, ge=0, le=100)
+    notify_telegram_traffic: bool = False
 
     @field_validator("outbound_test_destination", mode="before")
     @classmethod
@@ -48,7 +53,16 @@ class Settings(BaseSettings):
         if len(groups) != 4 or set(groups) != {"pending", "active", "error", "ended"}:
             raise ValueError("CONSOLE_DEFAULT_GROUPS must contain each canonical status once")
         modules = self.console_visible_modules.split(",")
-        allowed = {"overview", "board", "history", "agents", "numbers", "logs", "settings"}
+        allowed = {
+            "overview",
+            "tickets",
+            "board",
+            "history",
+            "agents",
+            "numbers",
+            "logs",
+            "settings",
+        }
         if (
             len(modules) != len(set(modules))
             or not set(modules) <= allowed

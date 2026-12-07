@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 from livekit import rtc
-from livekit.agents import Agent, AgentServer, AgentSession, JobContext
+from livekit.agents import Agent, AgentServer, AgentSession, JobContext, function_tool
 from livekit.plugins import cartesia, deepgram, google, openai
 from sqlalchemy import select
 from voice_fleet_api.agent_schema import AgentConfig
@@ -25,6 +25,7 @@ from voice_fleet_api.models import (
     SessionEvent,
     VoiceSession,
 )
+from voice_fleet_api.tools import execute_tool
 
 logger = logging.getLogger(__name__)
 server = AgentServer()
@@ -302,6 +303,88 @@ def require_provider_key(name: str, reference: str | None) -> str:
     return value
 
 
+def build_agent_tools(session_id: UUID, config: AgentConfig) -> list[object]:
+    """Bind only allowlisted tools to the server-owned session_id."""
+    allowed = tuple(config.tool_allowlist)
+    if not allowed:
+        return []
+
+    def _run(tool_name: str, arguments: dict[str, object]) -> str:
+        with SessionLocal() as db:
+            result = execute_tool(
+                db,
+                session_id=session_id,
+                allowed_tools=allowed,
+                tool_name=tool_name,
+                arguments=arguments,
+                settings=get_settings(),
+            )
+        return json.dumps(result, ensure_ascii=False)
+
+    tools: list[object] = []
+
+    if "lookup_order" in allowed:
+
+        @function_tool(
+            name="lookup_order",
+            description="Look up an e-commerce order by order number (e.g. 1042 or ORD-1042).",
+        )
+        async def lookup_order(order_number: str) -> str:
+            return await asyncio.to_thread(_run, "lookup_order", {"order_number": order_number})
+
+        tools.append(lookup_order)
+
+    if "create_support_ticket" in allowed:
+
+        @function_tool(
+            name="create_support_ticket",
+            description=(
+                "Create a customer support ticket for delivery, return, damaged item, "
+                "payment, or general issues."
+            ),
+        )
+        async def create_support_ticket(
+            summary: str,
+            issue_type: str = "general",
+            order_number: str = "",
+            urgency: str = "normal",
+        ) -> str:
+            args: dict[str, object] = {
+                "summary": summary,
+                "issue_type": issue_type,
+                "urgency": urgency,
+                "order_number": order_number or None,
+            }
+            return await asyncio.to_thread(_run, "create_support_ticket", args)
+
+        tools.append(create_support_ticket)
+
+    if "escalate_to_human" in allowed:
+
+        @function_tool(
+            name="escalate_to_human",
+            description=(
+                "Escalate the conversation to a human manager when the caller requests a "
+                "human, reports an urgent problem, or asks for a refund/exception."
+            ),
+        )
+        async def escalate_to_human(
+            reason: str,
+            urgency: str = "high",
+            order_number: str = "",
+        ) -> str:
+            args: dict[str, object] = {
+                "reason": reason,
+                "urgency": urgency,
+                "order_number": order_number or None,
+            }
+            return await asyncio.to_thread(_run, "escalate_to_human", args)
+
+        tools.append(escalate_to_human)
+
+    return tools
+
+
 def make_session(config: AgentConfig) -> AgentSession[None]:
     refs = config.provider_references
     language = config.locale.split("-")[0]
@@ -367,6 +450,29 @@ async def voice_session(ctx: JobContext) -> None:
             channel = await asyncio.to_thread(session_channel, session_id)
             direction = "outbound" if channel == "phone" else "browser"
         voice = make_session(config)
+        pending_tasks: set[asyncio.Task[object]] = set()
+
+        def schedule_event(
+            kind: str,
+            *,
+            speaker: str | None = None,
+            text: str | None = None,
+            details: dict[str, object] | None = None,
+            metrics: dict[str, object] | None = None,
+        ) -> None:
+            task = asyncio.create_task(
+                asyncio.to_thread(
+                    record_event,
+                    session_id,
+                    kind,
+                    speaker=speaker,
+                    text=text,
+                    details=details,
+                    metrics=metrics,
+                )
+            )
+            pending_tasks.add(task)
+            task.add_done_callback(pending_tasks.discard)
 
         @voice.on("user_input_transcribed")
         def on_user_transcript(event: object) -> None:
@@ -380,8 +486,7 @@ async def voice_session(ctx: JobContext) -> None:
                 last_interim_at = created
             else:
                 last_final_transcript_at = created if created > 0 else time.time()
-            record_event(
-                session_id,
+            schedule_event(
                 "transcript",
                 speaker="caller",
                 text=transcript,
@@ -399,8 +504,7 @@ async def voice_session(ctx: JobContext) -> None:
             interrupted = bool(getattr(item, "interrupted", False))
             item_metrics = getattr(item, "metrics", {})
             latency = response_latency(item_metrics, last_final_transcript_at)
-            record_event(
-                session_id,
+            schedule_event(
                 "transcript",
                 speaker="agent",
                 text=spoken,
@@ -408,21 +512,19 @@ async def voice_session(ctx: JobContext) -> None:
                 metrics={f"last_{latency[0]}": latency[1]} if latency is not None else None,
             )
             if latency is not None:
-                record_event(
-                    session_id,
+                schedule_event(
                     "metric",
                     details={"name": latency[0], "value": latency[1], "unit": "ms"},
                 )
             if interrupted:
-                record_event(session_id, "interruption", details={"source": "voice-worker"})
+                schedule_event("interruption", details={"source": "voice-worker"})
 
         @voice.on("session_usage_updated")
         def on_usage(event: object) -> None:
             usage = getattr(getattr(event, "usage", None), "model_usage", None)
             models = safe_usage(usage)
             if models:
-                record_event(
-                    session_id,
+                schedule_event(
                     "metric",
                     details={"name": "usage_updated"},
                     metrics={"usage": models},
@@ -458,7 +560,7 @@ async def voice_session(ctx: JobContext) -> None:
                 phone_identity = identity
             if identity.startswith("browser-") and identity not in browser_seen:
                 browser_seen.add(identity)
-                record_event(session_id, "browser_connected", details={"source": "browser"})
+                schedule_event("browser_connected", details={"source": "browser"})
             if channel == "phone" and pipeline_ready and not phone_connected:
                 if direction == "outbound" and identity != f"sip-{session_id}":
                     return
@@ -489,17 +591,24 @@ async def voice_session(ctx: JobContext) -> None:
         def on_participant_disconnected(participant: object) -> None:
             identity = str(getattr(participant, "identity", ""))
             if identity.startswith("browser-"):
-                record_event(session_id, "disconnected", details={"source": "browser"})
+                schedule_event("disconnected", details={"source": "browser"})
                 finished.set()
             if channel == "phone" and identity == phone_identity:
-                record_event(session_id, "disconnected", details={"source": "phone"})
+                schedule_event("disconnected", details={"source": "phone"})
                 finished.set()
 
         ctx.room.on("participant_connected", on_participant_connected)
         ctx.room.on("participant_disconnected", on_participant_disconnected)
         await ctx.connect()
+        agent_tools = build_agent_tools(session_id, config)
         await voice.start(
-            agent=Agent(instructions=config.instructions), room=ctx.room, record=False
+            agent=Agent(
+                instructions=config.instructions,
+                tools=agent_tools,  # type: ignore[arg-type]
+                min_endpointing_delay=0.8,
+            ),
+            room=ctx.room,
+            record=False,
         )
         if channel == "browser":
             await asyncio.to_thread(mark_active, session_id)

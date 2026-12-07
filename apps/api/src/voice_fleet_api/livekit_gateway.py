@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import os
 from datetime import timedelta
 from uuid import UUID
 
@@ -11,7 +12,7 @@ from livekit import api
 
 from voice_fleet_api.config import Settings
 
-WORKER_NAME = "voice-fleet-playground"
+WORKER_NAME = os.environ.get("LIVEKIT_WORKER_NAME", "voice-fleet-playground")
 logger = logging.getLogger(__name__)
 
 
